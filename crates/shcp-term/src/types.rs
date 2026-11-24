@@ -13,6 +13,12 @@ pub enum CursorShape {
     Beam,
     Underline,
 }
+/// The half of a cell the pointer is on. A selection takes in a cell only past its middle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellSide {
+    Left,
+    Right,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectKind {
     Simple,

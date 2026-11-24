@@ -452,7 +452,7 @@ impl TerminalHandle {
         drop(state);
         self.changed();
     }
-    pub fn select_begin(&self, point: GridPoint, kind: SelectKind) {
+    pub fn select_begin(&self, point: GridPoint, side: CellSide, kind: SelectKind) {
         let mut s = self.0.state.lock();
         let point = grid_point(&s, point);
         s.term.selection = Some(Selection::new(
@@ -462,16 +462,16 @@ impl TerminalHandle {
                 SelectKind::Line => SelectionType::Lines,
             },
             point,
-            Side::Left,
+            side_of(side),
         ));
         drop(s);
         self.changed();
     }
-    pub fn select_update(&self, point: GridPoint) {
+    pub fn select_update(&self, point: GridPoint, side: CellSide) {
         let mut s = self.0.state.lock();
         let point = grid_point(&s, point);
         if let Some(selection) = &mut s.term.selection {
-            selection.update(point, Side::Right);
+            selection.update(point, side_of(side));
         }
         drop(s);
         self.changed();
@@ -607,6 +607,12 @@ fn grid_point(s: &State, p: GridPoint) -> Point {
         Column((p.col as usize).min(s.term.columns() - 1)),
     )
 }
+fn side_of(side: CellSide) -> Side {
+    match side {
+        CellSide::Left => Side::Left,
+        CellSide::Right => Side::Right,
+    }
+}
 /// Where the screen is on the grid: how far it is scrolled back, and its size.
 #[derive(Clone, Copy)]
 struct Screen {
@@ -677,6 +683,25 @@ mod tests {
         };
         let (terminal, input) = TerminalHandle::new(TerminalId(1), 80, 24, 0, palette, notify);
         (terminal, copied, input)
+    }
+
+    #[test]
+    fn a_selection_dragged_either_way_keeps_its_first_and_last_cells() {
+        let (terminal, _, _) = terminal();
+        terminal.feed(b"first$\r\nsecond$");
+        let at = |row, col| GridPoint { row, col };
+        terminal.select_begin(at(0, 0), CellSide::Left, SelectKind::Simple);
+        terminal.select_update(at(1, 6), CellSide::Right);
+        assert_eq!(
+            terminal.selection_text().as_deref(),
+            Some("first$\nsecond$")
+        );
+        terminal.select_begin(at(1, 6), CellSide::Right, SelectKind::Simple);
+        terminal.select_update(at(0, 0), CellSide::Left);
+        assert_eq!(
+            terminal.selection_text().as_deref(),
+            Some("first$\nsecond$")
+        );
     }
 
     #[test]

@@ -20,7 +20,9 @@ use gpui::{
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Point, ScrollWheelEvent, SharedString, Stateful, Subscription, Task, Window, div, px,
 };
-use shcp_core::term::{self, GridPoint, MouseAction, MouseInput, SelectKind, TerminalLink};
+use shcp_core::term::{
+    self, CellSide, GridPoint, MouseAction, MouseInput, SelectKind, TerminalLink,
+};
 use shcp_core::{
     Event, HostId, NoticeLevel, PasteFile, Persistence, RequestId, SessionId, SessionState,
     TerminalHandle, TerminalId,
@@ -36,6 +38,7 @@ const CONTENT_TOP_PADDING: f32 = 14.;
 
 struct Selecting {
     origin: GridPoint,
+    side: CellSide,
     started: bool,
 }
 
@@ -556,6 +559,23 @@ impl TerminalView {
         })
     }
 
+    /// Which half of its cell the pointer is on. Left of the grid counts as the left half of the
+    /// first column and right of it as the right half of the last, so a drag from the margins
+    /// takes in whole lines.
+    fn cell_side(&self, position: Point<Pixels>) -> CellSide {
+        let Some(m) = self.metrics.get() else {
+            return CellSide::Left;
+        };
+        let x = (position.x - m.bounds.left()) / m.cell_width;
+        if x < 0. {
+            CellSide::Left
+        } else if x >= m.cols as f32 || x.fract() >= 0.5 {
+            CellSide::Right
+        } else {
+            CellSide::Left
+        }
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -600,11 +620,13 @@ impl TerminalView {
         let Some(point) = self.grid_point(event.position) else {
             return;
         };
+        let side = self.cell_side(event.position);
         match event.click_count {
             1 => {
                 self.terminal.select_clear();
                 self.selecting = Some(Selecting {
                     origin: point,
+                    side,
                     started: false,
                 });
             }
@@ -614,9 +636,10 @@ impl TerminalView {
                 } else {
                     SelectKind::Line
                 };
-                self.terminal.select_begin(point, kind);
+                self.terminal.select_begin(point, side, kind);
                 self.selecting = Some(Selecting {
                     origin: point,
+                    side,
                     started: true,
                 });
             }
@@ -663,10 +686,11 @@ impl TerminalView {
                 return;
             }
             self.terminal
-                .select_begin(selecting.origin, SelectKind::Simple);
+                .select_begin(selecting.origin, selecting.side, SelectKind::Simple);
             selecting.started = true;
         }
-        self.terminal.select_update(point);
+        self.terminal
+            .select_update(point, self.cell_side(event.position));
         cx.notify();
     }
 
