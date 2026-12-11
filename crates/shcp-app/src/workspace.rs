@@ -2081,15 +2081,18 @@ impl Workspace {
             .into_any_element();
         // Always at the right: under the caption buttons when the cards reach the top.
         let caption_room = title_bar::caption_room();
-        let header = panel::header(
-            tools_shown,
-            vec![
-                tile(Mark::Icon(IconName::Folder), color, None, &theme).into_any_element(),
-                crumbs,
-            ],
-            vec![nav, tools, close],
-        )
-        .when(caption_room > px(0.), |this| this.pr(caption_room));
+        let header = focus_files_header(
+            panel::header(
+                tools_shown,
+                vec![
+                    tile(Mark::Icon(IconName::Folder), color, None, &theme).into_any_element(),
+                    crumbs,
+                ],
+                vec![nav, tools, close],
+            )
+            .when(caption_room > px(0.), |this| this.pr(caption_room)),
+            files.focus_handle(cx),
+        );
         // Alone, a card has nothing to stand out from.
         let dimmed =
             !self.tabs[index].files_alone(cx) && !files.read(cx).contains_focus(window, cx);
@@ -2919,5 +2922,70 @@ impl Render for Workspace {
                 }
                 chrome::Top::Strip => WindowControls::flush(title_bar::HEIGHT),
             })
+    }
+}
+
+fn focus_files_header(header: Div, focus: FocusHandle) -> Div {
+    header.on_mouse_down(MouseButton::Left, move |_, window, _| {
+        // A focusable control such as the filter gets the first chance on mouse down.
+        if !window.default_prevented() {
+            window.focus(&focus);
+            window.prevent_default();
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, point};
+
+    struct FilesHeader {
+        workspace: FocusHandle,
+        list: FocusHandle,
+        filter: FocusHandle,
+        visited: bool,
+    }
+
+    impl Render for FilesHeader {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let header = div()
+                .flex()
+                .h(px(32.))
+                .child(
+                    div()
+                        .id("back")
+                        .w(px(100.))
+                        .h_full()
+                        .on_click(cx.listener(|this, _, _, _| this.visited = true)),
+                )
+                .child(div().track_focus(&self.filter).w(px(100.)).h_full());
+            div()
+                .track_focus(&self.workspace)
+                .size_full()
+                .child(focus_files_header(header, self.list.clone()))
+                .child(div().track_focus(&self.list).w(px(200.)).h(px(32.)))
+        }
+    }
+
+    #[gpui::test]
+    fn files_header_clicks_keep_keyboard_focus_in_files(cx: &mut TestAppContext) {
+        let (root, cx) = cx.add_window_view(|_, cx| FilesHeader {
+            workspace: cx.focus_handle(),
+            list: cx.focus_handle(),
+            filter: cx.focus_handle(),
+            visited: false,
+        });
+        cx.update(|window, cx| window.focus(&root.read(cx).list));
+        cx.simulate_click(point(px(10.), px(10.)), Default::default());
+        cx.update(|window, app| {
+            let view = root.read(app);
+            assert!(view.visited);
+            assert!(view.list.is_focused(window));
+        });
+        cx.simulate_click(point(px(110.), px(10.)), Default::default());
+        cx.update(|window, app| assert!(root.read(app).filter.is_focused(window)));
+        cx.simulate_click(point(px(10.), px(10.)), Default::default());
+        cx.update(|window, app| assert!(root.read(app).list.is_focused(window)));
     }
 }

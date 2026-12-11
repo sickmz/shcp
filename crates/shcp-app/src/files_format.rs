@@ -4,7 +4,7 @@ use shcp_core::{EntryKind, RemoteEntry};
 use std::time::SystemTime;
 
 /// A size as a number and its unit: bytes whole, larger units with one decimal.
-fn scaled(size: u64) -> (String, &'static str) {
+pub(crate) fn size_parts(size: u64) -> (String, &'static str) {
     let mut value = size as f64;
     for unit in ["B", "KB", "MB", "GB"] {
         if value < 1024. {
@@ -20,16 +20,8 @@ fn scaled(size: u64) -> (String, &'static str) {
 }
 
 pub(crate) fn bytes(size: u64) -> String {
-    let (number, unit) = scaled(size);
+    let (number, unit) = size_parts(size);
     format!("{number} {unit}")
-}
-
-/// A size in two parts, the number and its unit, for columns that set them apart.
-pub(crate) fn size_parts(entry: &RemoteEntry) -> (String, &'static str) {
-    if entry.kind == EntryKind::Dir {
-        return (String::new(), "");
-    }
-    scaled(entry.size)
 }
 
 /// The short label a file wears in the list: its extension, or what a dot file is about.

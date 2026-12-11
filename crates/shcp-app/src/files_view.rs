@@ -17,9 +17,9 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Corner, Div, Entity, EventEmitter,
     ExternalPaths, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
-    PathPromptOptions, Pixels, Point, ScrollStrategy, SharedString, Stateful, Subscription,
-    UniformListScrollHandle, WeakEntity, Window, anchored, canvas, deferred, div, img, point, px,
-    uniform_list,
+    PathPromptOptions, Pixels, Point, ScrollStrategy, SharedString, Stateful, Subscription, Task,
+    UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, anchored, canvas, deferred,
+    div, img, point, px, uniform_list,
 };
 use shcp_core::{
     EngineHandle, EntryKind, Event, HostId, NoticeLevel, RemoteEntry, RequestId, SearchScope,
@@ -42,6 +42,35 @@ enum SortKey {
     Size,
     Modified,
 }
+
+struct FolderSize {
+    bytes: Option<u64>,
+    measured_at: Instant,
+}
+
+struct FolderSizeLoader(WeakEntity<FilesView>);
+
+impl UniformListDecoration for FolderSizeLoader {
+    fn compute(
+        &self,
+        visible: Range<usize>,
+        _: Bounds<Pixels>,
+        _: Point<Pixels>,
+        _: Pixels,
+        _: usize,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.0
+            .update(cx, |view, cx| view.load_folder_sizes(visible, cx))
+            .ok();
+        div().into_any_element()
+    }
+}
+
+const FOLDER_SIZE_JOBS: usize = 3;
+/// A recent result can be shown at once when the user comes back to a folder.
+const FOLDER_SIZE_CACHE_FOR: Duration = Duration::from_secs(30);
 
 const SIZE_W: f32 = 76.;
 const MODIFIED_W: f32 = 92.;
@@ -162,6 +191,8 @@ pub(crate) struct FilesView {
     all_entries: Vec<RemoteEntry>,
     /// The rows on screen: `all_entries` narrowed by the filter and the hidden files setting.
     entries: Vec<RemoteEntry>,
+    folder_sizes: HashMap<String, FolderSize>,
+    folder_size_tasks: HashMap<String, Task<()>>,
     show_hidden: bool,
     /// Folders to return to with the back button.
     history: Vec<String>,
@@ -353,6 +384,8 @@ impl FilesView {
             path: String::new(),
             all_entries: Vec::new(),
             entries: Vec::new(),
+            folder_sizes: HashMap::new(),
+            folder_size_tasks: HashMap::new(),
             show_hidden,
             history: Vec::new(),
             going_back: false,
@@ -466,6 +499,7 @@ impl FilesView {
             Some(rest) => rest.trim_start_matches('/').to_string(),
             None => path,
         };
+        self.folder_size_tasks.clear();
         self.pending_home = None;
         self.loading = true;
         self.pending_list = Some(self.state.read(cx).engine.list_dir(self.session, path));
@@ -489,6 +523,7 @@ impl FilesView {
         if self.search.is_some() {
             self.close_search(cx);
         }
+        self.folder_size_tasks.clear();
         // What floats over the list is about this folder.
         self.perms = None;
         self.looking = false;
@@ -511,6 +546,8 @@ impl FilesView {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.folder_sizes.clear();
+        self.folder_size_tasks.clear();
         if let Some((query, everywhere)) = self
             .search
             .as_ref()
@@ -585,6 +622,8 @@ impl FilesView {
     fn drop_pending(&mut self) {
         self.pending_home = None;
         self.pending_list = None;
+        self.folder_sizes.clear();
+        self.folder_size_tasks.clear();
         self.pending_ops.clear();
         self.uploads.clear();
     }
@@ -758,6 +797,8 @@ impl FilesView {
         mut entries: Vec<RemoteEntry>,
         cx: &mut Context<Self>,
     ) {
+        self.folder_sizes
+            .retain(|_, size| size.measured_at.elapsed() < FOLDER_SIZE_CACHE_FOR);
         self.sort_entries(&mut entries);
         if path != self.path {
             if !self.path.is_empty() && !self.going_back {
@@ -810,6 +851,9 @@ impl FilesView {
                 .cloned()
                 .collect()
         };
+        if self.entries.is_empty() {
+            self.folder_size_tasks.clear();
+        }
         let visible: HashSet<_> = self.entries.iter().map(|e| e.path.clone()).collect();
         self.selected.retain(|p| visible.contains(p));
         self.anchor = None;
@@ -821,9 +865,14 @@ impl FilesView {
     fn sort_entries(&self, entries: &mut [RemoteEntry]) {
         let (key, ascending) = (self.sort, self.ascending);
         entries.sort_by(|a, b| {
+            let mut missing = std::cmp::Ordering::Equal;
             let by_column = match key {
                 SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                SortKey::Size => a.size.cmp(&b.size),
+                SortKey::Size => {
+                    let (a, b) = (self.entry_size(a), self.entry_size(b));
+                    missing = a.is_none().cmp(&b.is_none());
+                    a.cmp(&b)
+                }
                 SortKey::Modified => a.modified.cmp(&b.modified),
             };
             let by_column = if ascending {
@@ -833,6 +882,7 @@ impl FilesView {
             };
             (a.kind != EntryKind::Dir)
                 .cmp(&(b.kind != EntryKind::Dir))
+                .then(missing)
                 .then(by_column)
                 .then_with(|| a.name.cmp(&b.name))
         });
@@ -845,10 +895,83 @@ impl FilesView {
             self.sort = key;
             self.ascending = true;
         }
+        self.resort(cx);
+    }
+
+    fn resort(&mut self, cx: &mut Context<Self>) {
         let mut entries = std::mem::take(&mut self.all_entries);
         self.sort_entries(&mut entries);
         self.all_entries = entries;
         self.apply_filter(cx);
+    }
+
+    fn entry_size(&self, entry: &RemoteEntry) -> Option<u64> {
+        if entry.kind != EntryKind::Dir {
+            return Some(entry.size);
+        }
+        self.folder_sizes.get(&entry.path)?.bytes
+    }
+
+    fn load_folder_sizes(&mut self, visible: Range<usize>, cx: &mut Context<Self>) {
+        if self.loading || !self.ready(cx) {
+            return;
+        }
+        let Some(rows) = self.entries.get(visible) else {
+            return;
+        };
+        self.folder_size_tasks
+            .retain(|path, _| rows.iter().any(|entry| &entry.path == path));
+        let paths: Vec<_> = rows
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::Dir)
+            .filter(|entry| {
+                !self.folder_sizes.contains_key(&entry.path)
+                    && !self.folder_size_tasks.contains_key(&entry.path)
+            })
+            .take(FOLDER_SIZE_JOBS.saturating_sub(self.folder_size_tasks.len()))
+            .map(|entry| entry.path.clone())
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let engine = self.state.read(cx).engine.clone();
+        let session = self.session;
+        for path in paths {
+            let target = path.clone();
+            let engine = engine.clone();
+            let task = cx.spawn(async move |this, cx| {
+                let bytes = engine.folder_size(session, target.clone()).await.ok();
+                this.update(cx, |this, cx| {
+                    this.folder_size_tasks.remove(&target);
+                    this.folder_sizes.insert(
+                        target,
+                        FolderSize {
+                            bytes,
+                            measured_at: Instant::now(),
+                        },
+                    );
+                    if bytes.is_some() && this.sort == SortKey::Size {
+                        let row_path = |index: Option<usize>| {
+                            index
+                                .and_then(|i| this.entries.get(i))
+                                .map(|entry| entry.path.clone())
+                        };
+                        let (anchor, cursor) = (row_path(this.anchor), row_path(this.cursor));
+                        this.resort(cx);
+                        let row_index = |path: Option<String>| {
+                            path.and_then(|path| {
+                                this.entries.iter().position(|entry| entry.path == path)
+                            })
+                        };
+                        (this.anchor, this.cursor) = (row_index(anchor), row_index(cursor));
+                    } else {
+                        cx.notify();
+                    }
+                })
+                .ok();
+            });
+            self.folder_size_tasks.insert(path, task);
+        }
     }
 
     // ---- context menu ----
@@ -2346,7 +2469,7 @@ impl FilesView {
                         }),
                     )
                     .child(name_cell(entry, mark, shown_name))
-                    .child(size_cell(entry, &theme))
+                    .child(self.size_cell(entry, &theme, cx))
                     .when(width >= MODIFIED_FROM, |this| {
                         this.child(modified_cell(entry, index, &theme))
                     })
@@ -2355,6 +2478,33 @@ impl FilesView {
                     }),
             )
             .into_any_element()
+    }
+
+    fn size_cell(&self, entry: &RemoteEntry, theme: &Theme, cx: &App) -> Div {
+        let cell = div()
+            .w(px(SIZE_W))
+            .flex()
+            .flex_none()
+            .justify_end()
+            .gap(px(4.))
+            .font_family(crate::theme::mono_font())
+            .text_size(crate::theme::ui_px(13.))
+            .text_color(theme.text_muted);
+        if let Some(size) = self.entry_size(entry) {
+            let (number, unit) = files_format::size_parts(size);
+            return cell
+                .child(number)
+                .child(div().text_color(theme.text_disabled).child(unit));
+        }
+        if self.folder_sizes.contains_key(&entry.path) {
+            return cell.child(
+                div()
+                    .id("size-unavailable")
+                    .tooltip(crate::widgets::tooltip::tooltip("Folder size unavailable"))
+                    .child("—"),
+            );
+        }
+        cell.child(if self.ready(cx) { "…" } else { "—" })
     }
 
     /// What to click to change the permissions: a small control, with the popover under it.
@@ -2483,21 +2633,6 @@ fn name_cell(entry: &RemoteEntry, mark: AnyElement, shown_name: String) -> Div {
                 })
                 .child(shown_name),
         )
-}
-
-fn size_cell(entry: &RemoteEntry, theme: &Theme) -> Div {
-    let (number, unit) = files_format::size_parts(entry);
-    div()
-        .w(px(SIZE_W))
-        .flex()
-        .flex_none()
-        .justify_end()
-        .gap(px(4.))
-        .font_family(crate::theme::mono_font())
-        .text_size(crate::theme::ui_px(13.))
-        .text_color(theme.text_muted)
-        .child(number)
-        .child(div().text_color(theme.text_disabled).child(unit))
 }
 
 fn modified_cell(entry: &RemoteEntry, index: usize, theme: &Theme) -> Stateful<Div> {
@@ -3187,6 +3322,7 @@ impl Render for FilesView {
                                                 .collect::<Vec<_>>()
                                         }),
                                     )
+                                    .with_decoration(FolderSizeLoader(cx.entity().downgrade()))
                                     .track_scroll(self.list_scroll.clone())
                                     .size_full(),
                                 )

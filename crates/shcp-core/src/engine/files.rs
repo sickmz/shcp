@@ -17,6 +17,17 @@ impl EngineHandle {
     pub fn list_dir(&self, s: SessionId, path: String) -> RequestId {
         self.file(s, FileOp::List(path))
     }
+    /// Counts the contents of one folder. Dropping the future cancels the calculation.
+    pub async fn folder_size(&self, s: SessionId, path: String) -> Result<u64> {
+        let control = self.control(s).context("Session does not exist")?;
+        let cancel = child_cancel(Some(&control));
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        self.0
+            .runtime
+            .handle
+            .spawn(async move { control.files().await?.folder_size(&path, &cancel).await })
+            .await?
+    }
     /// Asks what a path really is; `Event::RemoteKind` tells.
     pub fn entry_kind(&self, s: SessionId, path: String) -> RequestId {
         self.file(s, FileOp::Kind(path))

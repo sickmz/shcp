@@ -85,6 +85,15 @@ impl server::Handler for TestServer {
         let command = String::from_utf8_lossy(command).into_owned();
         self.side.commands.lock().push(command.clone());
         session.channel_success(channel)?;
+        if command.contains("shcp-size") {
+            // Login output and the start marker can be split across SSH packets.
+            session.data(channel, b"Welcome\n\0shcp-".to_vec())?;
+            session.data(channel, b"size\0".to_vec())?;
+            session.data(channel, b"4097\n".to_vec())?;
+            session.exit_status_request(channel, u32::from(command.contains("partial")))?;
+            session.close(channel)?;
+            return Ok(());
+        }
         // A command with "fail" in it ends as a failed `cp` does.
         let status = if command.contains("fail") {
             session.extended_data(channel, 1, b"cp: cannot stat: no such file".to_vec())?;
@@ -94,6 +103,15 @@ impl server::Handler for TestServer {
         };
         session.exit_status_request(channel, status)?;
         session.close(channel)?;
+        Ok(())
+    }
+    async fn subsystem_request(
+        &mut self,
+        channel: russh::ChannelId,
+        _: &str,
+        session: &mut Session,
+    ) -> Result<()> {
+        session.channel_failure(channel)?;
         Ok(())
     }
     async fn channel_open_direct_tcpip(
@@ -519,6 +537,24 @@ async fn a_copy_runs_cp_with_every_path_quoted_and_reports_what_it_says() {
         .await
         .unwrap_err();
     assert!(format!("{error:#}").contains("cannot stat"), "{error:#}");
+}
+
+#[tokio::test]
+async fn folder_size_uses_the_server_total_only_when_the_command_succeeds() {
+    let dir = Scratch::new("session-test");
+    let (port, _, side) = ssh_server_with_side(1).await;
+    let ctx = context(&dir, test_host("target", port), vec![]);
+    let (ssh, _jumps) = connected(&ctx).await.unwrap();
+    let files = crate::files::Files::new(Arc::new(ssh));
+    let cancel = CancellationToken::new();
+    let size =
+        |path| tokio::time::timeout(Duration::from_secs(5), files.folder_size(path, &cancel));
+    assert_eq!(size("/a b/it's").await.unwrap().unwrap(), 4097);
+    // The test server has no SFTP. A failed command cannot supply its partial total.
+    assert!(size("/partial").await.unwrap().is_err());
+    let commands = side.commands.lock();
+    assert_eq!(commands.len(), 2);
+    assert!(commands[0].contains("shcp-size"));
 }
 
 /// Connects to the proxy as soon as it listens.

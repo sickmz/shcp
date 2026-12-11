@@ -15,8 +15,8 @@ struct Disk {
     links: HashMap<String, String>,
     /// Folders and their contents, by name.
     dirs: HashMap<String, Vec<String>>,
-    /// Handles of folders being listed, which give their contents once.
-    listings: HashMap<String, Vec<String>>,
+    /// Handles of folders being listed, with the path used to open them.
+    listings: HashMap<String, (String, Vec<String>)>,
     modes: HashMap<String, u32>,
     handles: HashMap<String, String>,
     next: u64,
@@ -159,24 +159,25 @@ impl russh_sftp::server::Handler for Server {
             .ok_or(StatusCode::NoSuchFile)?;
         disk.next += 1;
         let handle = disk.next.to_string();
-        disk.listings.insert(handle.clone(), names);
+        disk.listings.insert(handle.clone(), (path, names));
         Ok(Handle { id, handle })
     }
     async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, StatusCode> {
-        let names = self
+        let (path, names) = self
             .0
             .lock()
             .listings
             .remove(&handle)
             .ok_or(StatusCode::Eof)?;
-        let files = names
-            .into_iter()
-            .map(|filename| File {
+        let mut files = Vec::new();
+        for filename in names {
+            let attrs = self.lstat(id, files::join(&path, &filename)).await;
+            files.push(File {
                 longname: filename.clone(),
                 filename,
-                attrs: FileAttributes::empty(),
-            })
-            .collect();
+                attrs: attrs.map_or_else(|_| FileAttributes::empty(), |entry| entry.attrs),
+            });
+        }
         Ok(Name { id, files })
     }
     async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, StatusCode> {
@@ -325,6 +326,41 @@ fn folder_with_links(server: &Server) {
             .map(String::from)
             .to_vec(),
     );
+}
+
+#[tokio::test]
+async fn folder_size_counts_nested_and_hidden_files_without_following_links() {
+    let server = Server::default();
+    folder_with_links(&server);
+    {
+        let mut disk = server.0.lock();
+        disk.dirs.get_mut("/srv/f").unwrap().push("nested".into());
+        disk.dirs
+            .insert("/srv/f/nested".into(), vec![".hidden".into()]);
+        disk.files
+            .insert("/srv/f/nested/.hidden".into(), b"abc".to_vec());
+    }
+    let sftp = connect(&server).await;
+    let cancel = CancellationToken::new();
+    assert_eq!(
+        files::folder_size(&sftp, "/srv/f", &cancel).await.unwrap(),
+        8
+    );
+    assert_eq!(
+        files::folder_size(&sftp, "/elsewhere/dir", &cancel)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        files::folder_size(&sftp, "/srv/f/to-dir", &cancel)
+            .await
+            .is_err()
+    );
+    server.0.lock().files.remove("/srv/f/nested/.hidden");
+    assert!(files::folder_size(&sftp, "/srv/f", &cancel).await.is_err());
+    cancel.cancel();
+    assert!(files::folder_size(&sftp, "/srv/f", &cancel).await.is_err());
 }
 
 #[tokio::test]

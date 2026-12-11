@@ -10,21 +10,32 @@ use russh_sftp::{
 use std::{
     collections::{BTreeSet, HashSet, VecDeque},
     fmt::Write as _,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, UNIX_EPOCH},
 };
-use tokio::{io::AsyncWriteExt, sync::OnceCell, task::JoinSet};
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{OnceCell, Semaphore},
+    task::JoinSet,
+};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) struct Files {
     ssh: Arc<Ssh>,
     sftp: OnceCell<Arc<SftpSession>>,
+    folder_size_slots: Semaphore,
+    folder_size_shell_unavailable: AtomicBool,
 }
 impl Files {
     pub(crate) fn new(ssh: Arc<Ssh>) -> Self {
         Self {
             ssh,
             sftp: OnceCell::new(),
+            folder_size_slots: Semaphore::new(3),
+            folder_size_shell_unavailable: AtomicBool::new(false),
         }
     }
     pub(crate) fn ssh(&self) -> &Ssh {
@@ -44,6 +55,30 @@ impl Files {
             })
             .await
             .cloned()
+    }
+
+    pub(crate) async fn folder_size(&self, path: &str, cancel: &CancellationToken) -> Result<u64> {
+        // Tabs share a session, and an SFTP listing in progress needs time to close its handle.
+        let _slot = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("Folder size calculation cancelled"),
+            slot = self.folder_size_slots.acquire() => slot?,
+        };
+        if path.starts_with('/') && !self.folder_size_shell_unavailable.load(Ordering::Relaxed) {
+            match folder_size_on_server(self.ssh(), path, cancel).await {
+                ServerFolderSize::Measured(bytes) => return Ok(bytes),
+                ServerFolderSize::Unavailable if !cancel.is_cancelled() => {
+                    self.folder_size_shell_unavailable
+                        .store(true, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
+        if cancel.is_cancelled() {
+            bail!("Folder size calculation cancelled");
+        }
+        let sftp = self.get().await?;
+        folder_size(&sftp, path, cancel).await
     }
 }
 #[derive(Debug)]
@@ -389,6 +424,157 @@ pub(crate) async fn list(sftp: &SftpSession, path: &str) -> Result<Vec<RemoteEnt
         (a.kind != EntryKind::Dir, &a.name).cmp(&(b.kind != EntryKind::Dir, &b.name))
     });
     Ok(entries)
+}
+
+enum ServerFolderSize {
+    Measured(u64),
+    Unavailable,
+    Failed,
+}
+
+const SIZE_READY: &[u8] = b"\0shcp-size\0";
+
+fn folder_size_command(path: &str) -> String {
+    let path = shell_quote(path);
+    sh(&format!(
+        "LC_ALL=C; export LC_ALL; \
+         command -v awk >/dev/null 2>&1 && find . -maxdepth 0 -printf '' >/dev/null 2>&1 || exit 127; \
+         printf '\\000shcp-size\\000'; \
+         [ ! -L {path} ] && [ -d {path} ] || exit 1; \
+         {{ find {path} -type f -printf '%s\\n' && printf '%s\\n' done; }} | \
+         awk '$0 == \"done\" {{ if (total >= 9007199254740992) exit 1; printf \"%.0f\\n\", total; complete = 1; next }} \
+              {{ total += $0 }} END {{ if (!complete) exit 1 }}'"
+    ))
+}
+
+/// Keeps the per-file work on the server. A completion marker prevents a partial answer from
+/// passing through the pipe after `find` fails. Sizes beyond awk's exact integer range use SFTP.
+async fn folder_size_on_server(
+    ssh: &Ssh,
+    path: &str,
+    cancel: &CancellationToken,
+) -> ServerFolderSize {
+    let channel = tokio::select! {
+        _ = cancel.cancelled() => return ServerFolderSize::Failed,
+        channel = tokio::time::timeout(FIND_START, ssh.channel_open_session()) => channel,
+    };
+    let Ok(Ok(mut channel)) = channel else {
+        return ServerFolderSize::Unavailable;
+    };
+    if channel.exec(true, folder_size_command(path)).await.is_err() || channel.eof().await.is_err()
+    {
+        return ServerFolderSize::Unavailable;
+    }
+    let mut output = Vec::new();
+    let mut ready = false;
+    let mut status = None;
+    let startup = tokio::time::sleep(FIND_START);
+    tokio::pin!(startup);
+    let result = loop {
+        let message = tokio::select! {
+            _ = cancel.cancelled() => break ServerFolderSize::Failed,
+            _ = &mut startup, if !ready => break ServerFolderSize::Unavailable,
+            message = channel.wait() => message,
+        };
+        match message {
+            Some(russh::ChannelMsg::Data { data }) => {
+                if data.len() > MAX_COMMAND_ERROR.saturating_sub(output.len()) {
+                    break ServerFolderSize::Failed;
+                }
+                output.extend_from_slice(&data);
+                if !ready
+                    && let Some(at) = output
+                        .windows(SIZE_READY.len())
+                        .position(|b| b == SIZE_READY)
+                {
+                    output.drain(..at + SIZE_READY.len());
+                    ready = true;
+                }
+            }
+            Some(russh::ChannelMsg::ExitStatus { exit_status }) => status = Some(exit_status),
+            Some(russh::ChannelMsg::Failure) => break ServerFolderSize::Unavailable,
+            Some(russh::ChannelMsg::Close) | None => {
+                return match (ready, status) {
+                    (false, _) => ServerFolderSize::Unavailable,
+                    (true, Some(0)) => std::str::from_utf8(&output)
+                        .ok()
+                        .and_then(|text| text.trim().parse().ok())
+                        .map_or(ServerFolderSize::Failed, ServerFolderSize::Measured),
+                    _ => ServerFolderSize::Failed,
+                };
+            }
+            _ => {}
+        }
+    };
+    let _ = channel.signal(russh::Sig::TERM).await;
+    let _ = channel.close().await;
+    result
+}
+
+/// Sum the sizes of regular files, including hidden files. Directory metadata and links do not
+/// describe file contents. A failed listing leaves the size unknown instead of reporting a subtotal.
+pub(crate) async fn folder_size(
+    sftp: &SftpSession,
+    path: &str,
+    cancel: &CancellationToken,
+) -> Result<u64> {
+    let mut total = 0u64;
+    let mut folders = vec![path.to_string()];
+    while let Some(folder) = folders.pop() {
+        if cancel.is_cancelled() {
+            bail!("Folder size calculation cancelled");
+        }
+        // Check before opening each directory so cancellation can let read_dir close its handle.
+        let metadata = sftp
+            .symlink_metadata(&folder)
+            .await
+            .with_context(|| format!("Read {folder}"))?;
+        if metadata.file_type() != FileType::Dir {
+            bail!("{folder} is no longer a folder");
+        }
+        for entry in sftp
+            .read_dir(&folder)
+            .await
+            .with_context(|| format!("List {folder}"))?
+        {
+            if cancel.is_cancelled() {
+                bail!("Folder size calculation cancelled");
+            }
+            let name = entry.file_name();
+            if name == "." || name == ".." {
+                continue;
+            }
+            if name.is_empty() || name.contains(['/', '\0']) {
+                bail!("Invalid entry name in {folder}: {name:?}");
+            }
+            let mut metadata = entry.metadata();
+            if metadata.permissions.is_none()
+                || (metadata.file_type() == FileType::File && metadata.size.is_none())
+            {
+                let path = join(&folder, &name);
+                metadata = sftp
+                    .symlink_metadata(&path)
+                    .await
+                    .with_context(|| format!("Read {path}"))?;
+            }
+            if metadata.permissions.is_none() {
+                bail!("File type of {name} in {folder} is unavailable");
+            }
+            match metadata.file_type() {
+                FileType::Dir => folders.push(join(&folder, &name)),
+                FileType::File => {
+                    let size = metadata
+                        .size
+                        .with_context(|| format!("Size of {name} in {folder} is unavailable"))?;
+                    total = total
+                        .checked_add(size)
+                        .context("Folder size is too large")?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(total)
 }
 /// Where a search of the subfolders stops. The folders count only over SFTP.
 const MAX_SEARCH_RESULTS: usize = 1000;
